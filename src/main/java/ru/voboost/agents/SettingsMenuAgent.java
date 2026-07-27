@@ -21,9 +21,10 @@ import java.util.WeakHashMap;
  * Mechanics:
  * - hook CarSettingActivity.onCreate with an after-callback (the original has
  *   built the menu UI);
- * - clone the system settings button (mainMenuItemSystemSetting) — its
- *   LayoutParams and padding — into a new RelativeLayout row with a plain
- *   text label (icon cloning deferred);
+ * - deep-clone the system settings button (mainMenuItemSystemSetting) as a
+ *   full, independent view-tree copy — same concrete classes, same
+ *   drawables/background/foreground/elevation/chevron/icon — then retarget
+ *   its label text and click listener (see deepCloneView);
  * - insert the clone before the system button in the real items LinearLayout
  *   (menuContainer itself is a single-child scroll wrapper around it);
  * - click -> ActivityAnimUtils.startActivityByAnim(context, intent) with an
@@ -40,7 +41,6 @@ public final class SettingsMenuAgent implements Agent {
 
     private static final String CAR_SETTING_ACTIVITY = "com.qinggan.app.vehiclesetting.CarSettingActivity";
     private static final String ACTIVITY_ANIM_UTILS = "com.pateo.material.anim.ActivityAnimUtils";
-    private static final String BOLD_TEXT_VIEW = "com.pateo.material.widgets.BoldTextView";
     private static final String TARGET_PACKAGE = "ru.voboost";
     private static final String TARGET_ACTIVITY = "ru.voboost.MainActivity";
     private static final String MENU_TITLE = "Voboost";
@@ -76,7 +76,9 @@ public final class SettingsMenuAgent implements Agent {
         Log.i(TAG, "started");
     }
 
-    /** Clone the system settings button and insert a "Voboost" item before it. */
+    /** Clone the system settings button (as a full, independent view-tree copy
+     * — same classes, same drawables/text/chevron) and insert it before the
+     * original, then retarget its text and click listener. */
     private Object createMenuItem(AgentContext ctx, Object activity) throws Throwable {
         Reflect r = ctx.reflect();
         Object binding = r.getField(activity, "carSettingBinding");
@@ -90,72 +92,233 @@ public final class SettingsMenuAgent implements Agent {
         Object itemsLayout = menuContainer;
         Object mcChild0 = r.call(menuContainer, "getChildAt", 0);
         if (mcChild0 != null) itemsLayout = mcChild0;
-        Object systemButton = r.getField(binding, "mainMenuItemSystemSetting");
-        if (systemButton == null) { Log.e(TAG, "mainMenuItemSystemSetting missing"); return null; }
+        Object systemButtonObj = r.getField(binding, "mainMenuItemSystemSetting");
+        if (systemButtonObj == null) { Log.e(TAG, "mainMenuItemSystemSetting missing"); return null; }
+        android.view.View systemButton = (android.view.View) systemButtonObj;
 
-        // Resolve the classes lazily; on a stub they may be absent.
-        Class<?> viewCls = r.use("android.view.View");
-        Class<?> viewGroupCls = r.use("android.view.ViewGroup");
-        Class<?> relativeLayoutCls = r.use("android.widget.RelativeLayout");
-        if (viewCls == null || viewGroupCls == null || relativeLayoutCls == null) {
-            Log.e(TAG, "View classes unavailable (stub/ROM differs)");
-            return null;
-        }
-
-        // Custom click listener: launches our activity.
-        Object clickListener = makeClickListener(r, activity);
-
-        // Build the button. We construct a RelativeLayout, copy padding and
-        // layout params from the system button, add a localized text label,
-        // and set the click listener.
         Object content = r.use("android.app.ActivityThread") == null
             ? activity
             : callAppContext(r, activity);
-        Object button = r.newInstance("android.widget.RelativeLayout", content);
-        if (button == null) { Log.e(TAG, "RelativeLayout creation failed"); return null; }
+        android.content.Context appContext = (android.content.Context) content;
 
-        // Copy padding from the source button (best-effort).
-        copyPadding(r, systemButton, button);
-        // Copy LayoutParams (width/height/margins) so the clone takes the same
-        // space as a real menu row instead of collapsing to zero height —
-        // systemButton and our button are both android.widget.RelativeLayout
-        // (standard SDK class), so a direct View cast is safe here.
-        copyLayoutParams(systemButton, button);
-        // Copy background/foreground/elevation so the row looks and animates
-        // like a real menu item instead of a plain transparent rectangle.
-        copyChrome(systemButton, button);
-        // Add a visible label — without any child content the row renders at
-        // height 0 even with correct LayoutParams (wrap_content has nothing to
-        // wrap).
-        addLabel(r, content, button, systemButton);
-        // Set click listener.
-        callVoid(r, button, "setOnClickListener", clickListener);
+        // Clone the last regular feature row (e.g. "Vehicle health"), not the
+        // RelativeLayout-based Settings row: Settings is a ViewGroup with a
+        // separate TextView+ImageView child, and copyChrome makes every
+        // cloned node clickable/focusable — its child TextView then silently
+        // steals the tap before it reaches the row's own OnClickListener, and
+        // its own bottomMargin (15, Settings' pinned-row spacing, not normal
+        // row spacing) doesn't match. A regular row is a single leaf
+        // TextView/CompoundButton — no child to steal the tap, and its own
+        // LayoutParams already carry normal inter-row spacing verbatim.
+        android.view.View lastRow = lastGroupRow(itemsLayout);
+        if (lastRow == null) { Log.e(TAG, "lastGroupRow not found"); return null; }
+        android.view.View button = deepCloneView(appContext, lastRow);
+        if (button == null) { Log.e(TAG, "deepCloneView failed"); return null; }
+        button.setId(android.view.View.NO_ID);
 
-        // Insert before the system button in the real items layout (best-effort).
-        insertBeforeSystem(r, itemsLayout, button, systemButton);
+        // Retarget the clone's own label text and center it: the source row
+        // is left-aligned like its siblings, but this is our own standalone
+        // nav button, not a tab — it gets its own centered style.
+        android.widget.TextView label = findFirstTextView(button);
+        if (label != null) {
+            label.setText(MENU_TITLE);
+            label.setGravity(android.view.Gravity.CENTER);
+            attachChevron(label, systemButton);
+        }
+
+        // Launch immediately on tap, no selection/checked-toggle animation:
+        // a regular row is a real CompoundButton (BoldRadioButton), and its
+        // default touch dispatch always calls performClick() -> toggle()
+        // internally before notifying an OnClickListener — that toggle is
+        // exactly the "select this tab" highlight flash seen on the other
+        // rows. Consuming the touch event ourselves (returning true) means
+        // the view's own touch handling, and therefore toggle(), never runs.
+        button.setOnTouchListener(new android.view.View.OnTouchListener() {
+            @Override
+            public boolean onTouch(android.view.View v, android.view.MotionEvent event) {
+                if (event.getAction() == android.view.MotionEvent.ACTION_UP) {
+                    startApp(r, activity);
+                }
+                return true;
+            }
+        });
+
+        // Insert right after the source row, in its own parent (the
+        // scrolling feature-row group) — visually right above Settings,
+        // which is pinned separately as itemsLayout's own last child.
+        android.view.ViewGroup parent = (android.view.ViewGroup) lastRow.getParent();
+        parent.addView(button, parent.indexOfChild(lastRow) + 1);
         return button;
     }
 
-    /** Copy the source view's LayoutParams onto the destination view, so the
-     * clone occupies the same row height/width as a real menu item instead of
-     * collapsing to zero size. Both views are plain android.widget.RelativeLayout
-     * (standard SDK class), so a direct cast is safe without Reflect. */
-    private void copyLayoutParams(Object src, Object dst) {
+    /** Margin from the row's right edge to the chevron, matching the real
+     * mainMenuItemSystemSetting row's ImageView (android:layout_marginRight,
+     * ground truth from the decompiled activity_car_setting.xml: the row is
+     * 268dp wide with textAlignment="center" on a same-width TextView, and
+     * the 30x30dp chevron ImageView is a SEPARATE view pinned via
+     * alignParentRight + marginRight — not a compound drawable glued to the
+     * text. On this device dp==px (the chevron PNGs ship only at mdpi/1x). */
+    private static final int CHEVRON_MARGIN_END_PX = 26;
+
+    /** Attach a chevron to label's end, sized to the Settings row's own
+     * ImageView box (its actual LayoutParams w/h) rather than the drawable's
+     * intrinsic size — the intrinsic size of the underlying StateListDrawable
+     * asset does not match the 30x30 box it is normally constrained to.
+     *
+     * The real Settings row's text and chevron are fully independent views
+     * (text centered in its own 268dp box, chevron separately pinned to the
+     * row's right edge) — there is no "gap from text" in the source at all.
+     * Our row is a single leaf (no child views to position independently),
+     * so the closest faithful reproduction is a compound "end" drawable
+     * pinned via paddingRight = the same 26px margin-from-edge the real
+     * ImageView uses, with the label simply gravity=CENTER like the real
+     * TextView's textAlignment="center" — not padding tricks aimed at
+     * pulling the chevron close to the text, which the source never does.
+     *
+     * A compound "end" drawable also shrinks the AVAILABLE area gravity=CENTER
+     * centers the text within (it subtracts paddingRight + drawable width
+     * from the right side only) — with paddingRight=26 alone the text lands
+     * off-center (shifted left by roughly half the drawable's footprint).
+     * paddingLeft = paddingRight + chevronWidth cancels that asymmetry so
+     * the text still lands at the row's true center, exactly like the real
+     * TextView's textAlignment="center" (which has no such reservation to
+     * begin with, since its chevron is a fully independent sibling view). */
+    private void attachChevron(android.widget.TextView label, android.view.View systemButton) {
         try {
-            android.view.View srcView = (android.view.View) src;
-            android.view.View dstView = (android.view.View) dst;
-            android.view.ViewGroup.LayoutParams lp = srcView.getLayoutParams();
-            if (lp != null) {
-                // Clone via the params' own copy constructor so the type
-                // matches what the parent (itemsLayout) expects.
-                dstView.setLayoutParams(cloneLayoutParams(lp));
-            }
+            android.widget.ImageView chevronSrc = findFirstImageView(systemButton);
+            if (chevronSrc == null) return;
+            android.graphics.drawable.Drawable chevron = cloneDrawable(chevronSrc.getDrawable());
+            if (chevron == null) chevron = cloneDrawable(chevronSrc.getBackground());
+            if (chevron == null) return;
+            android.view.ViewGroup.LayoutParams chevronLp = chevronSrc.getLayoutParams();
+            int chevronW = chevronLp != null && chevronLp.width > 0 ? chevronLp.width : chevron.getIntrinsicWidth();
+            int chevronH = chevronLp != null && chevronLp.height > 0 ? chevronLp.height : chevron.getIntrinsicHeight();
+            chevron.setBounds(0, 0, chevronW, chevronH);
+            label.setCompoundDrawables(null, null, chevron, null);
+            label.setCompoundDrawablePadding(0);
+            label.setPadding(CHEVRON_MARGIN_END_PX + chevronW, label.getPaddingTop(),
+                CHEVRON_MARGIN_END_PX, label.getPaddingBottom());
+            label.setGravity(android.view.Gravity.CENTER);
         } catch (Throwable t) {
-            Log.e(TAG, "copyLayoutParams failed: " + t, t);
+            Log.e(TAG, "attachChevron failed: " + t, t);
         }
     }
 
+    /** Recursively clone a view tree: same concrete class (reflectively
+     * instantiated via its (Context) constructor — the standard Android View
+     * convention), same LayoutParams/padding/background/foreground/elevation/
+     * stateListAnimator, and (for TextView/ImageView) same text/drawable
+     * content. Falls back to a same-kind SDK base class (TextView/ImageView/
+     * ViewGroup) when the concrete class has no (Context) constructor, and
+     * gives up on a single node (returns null, skipped by the caller) rather
+     * than throwing, per this agent's defensive-UI philosophy. */
+    private android.view.View deepCloneView(android.content.Context ctx, android.view.View src) {
+        try {
+            android.view.View clone;
+            if (src instanceof android.view.ViewGroup) {
+                android.view.ViewGroup srcGroup = (android.view.ViewGroup) src;
+                android.view.ViewGroup group = (android.view.ViewGroup) instantiateSameOrFallback(ctx, src);
+                if (group == null) return null;
+                for (int i = 0; i < srcGroup.getChildCount(); i++) {
+                    android.view.View srcChild = srcGroup.getChildAt(i);
+                    android.view.View childClone = deepCloneView(ctx, srcChild);
+                    if (childClone == null) continue;
+                    group.addView(childClone);
+                }
+                clone = group;
+            } else {
+                clone = instantiateSameOrFallback(ctx, src);
+                if (clone == null) return null;
+                if (src instanceof android.widget.TextView) {
+                    android.widget.TextView srcTv = (android.widget.TextView) src;
+                    android.widget.TextView tv = (android.widget.TextView) clone;
+                    tv.setText(srcTv.getText());
+                    tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, srcTv.getTextSize());
+                    tv.setTextColor(srcTv.getCurrentTextColor());
+                    tv.setTypeface(srcTv.getTypeface());
+                    tv.setGravity(srcTv.getGravity());
+                    android.graphics.drawable.Drawable[] cd = srcTv.getCompoundDrawables();
+                    tv.setCompoundDrawablesWithIntrinsicBounds(
+                        cloneDrawable(cd[0]), cloneDrawable(cd[1]), cloneDrawable(cd[2]), cloneDrawable(cd[3]));
+                    tv.setCompoundDrawablePadding(srcTv.getCompoundDrawablePadding());
+                } else if (src instanceof android.widget.ImageView) {
+                    android.widget.ImageView srcIv = (android.widget.ImageView) src;
+                    android.widget.ImageView iv = (android.widget.ImageView) clone;
+                    android.graphics.drawable.Drawable d = cloneDrawable(srcIv.getDrawable());
+                    if (d != null) iv.setImageDrawable(d);
+                    iv.setScaleType(srcIv.getScaleType());
+                }
+                // CompoundButton (RadioButton/CheckBox) keeps its selection
+                // indicator in a separate buttonDrawable, not background —
+                // the TextView branch above never touches it. Missing this
+                // is exactly why a bare-constructed clone shows the stock
+                // Android radio circle instead of the source row's own
+                // (often hidden/custom) indicator.
+                if (src instanceof android.widget.CompoundButton) {
+                    android.widget.CompoundButton srcCb = (android.widget.CompoundButton) src;
+                    android.widget.CompoundButton cb = (android.widget.CompoundButton) clone;
+                    cb.setButtonDrawable(cloneDrawable(srcCb.getButtonDrawable()));
+                    cb.setChecked(srcCb.isChecked());
+                }
+            }
+            // The root of this clone (not just its children, handled by the
+            // recursive calls above) needs its own LayoutParams copied —
+            // addView(view, index) without them falls back to the parent's
+            // generateDefaultLayoutParams() (wrap_content, no margins),
+            // which is exactly what produced the wrong indent/centering and
+            // missing spacing before an inserted clone.
+            if (src.getLayoutParams() != null) {
+                clone.setLayoutParams(cloneLayoutParams(src.getLayoutParams()));
+            }
+            copyChrome(src, clone);
+            clone.setPadding(src.getPaddingLeft(), src.getPaddingTop(),
+                src.getPaddingRight(), src.getPaddingBottom());
+            return clone;
+        } catch (Throwable t) {
+            Log.e(TAG, "deepCloneView failed for " + src.getClass().getName() + ": " + t, t);
+            return null;
+        }
+    }
+
+    /** Instantiate the same concrete class as src via its (Context)
+     * constructor; if that constructor doesn't exist (a custom vendor view
+     * with only e.g. a (Context, AttributeSet) constructor), fall back to
+     * the closest SDK base type we can construct plainly. */
+    private android.view.View instantiateSameOrFallback(android.content.Context ctx, android.view.View src) {
+        try {
+            java.lang.reflect.Constructor<? extends android.view.View> c =
+                src.getClass().getConstructor(android.content.Context.class);
+            return c.newInstance(ctx);
+        } catch (Throwable ignored) {
+            // Fall through to an SDK-base fallback below.
+        }
+        if (src instanceof android.widget.TextView) return new android.widget.TextView(ctx);
+        if (src instanceof android.widget.ImageView) return new android.widget.ImageView(ctx);
+        if (src instanceof android.widget.LinearLayout) return new android.widget.LinearLayout(ctx);
+        if (src instanceof android.widget.FrameLayout) return new android.widget.FrameLayout(ctx);
+        if (src instanceof android.view.ViewGroup) return new android.widget.RelativeLayout(ctx);
+        return null;
+    }
+
+    /** Clone a drawable via its ConstantState so two views never share (and
+     * desync) the same mutable Drawable instance. */
+    private android.graphics.drawable.Drawable cloneDrawable(android.graphics.drawable.Drawable d) {
+        if (d == null) return null;
+        android.graphics.drawable.Drawable.ConstantState cs = d.getConstantState();
+        return cs != null ? cs.newDrawable().mutate() : d;
+    }
+
+    /** Clone LayoutParams via the concrete params' own copy constructor, so
+     * the type matches what the destination parent expects. RelativeLayout.
+     * LayoutParams MUST be checked before the generic MarginLayoutParams case
+     * below (it is a MarginLayoutParams subclass) — falling through to the
+     * generic copy constructor drops its alignment rules array
+     * (ALIGN_PARENT_END/CENTER_VERTICAL/etc.), which is exactly what
+     * repositioned the chevron and icon to the top-left default. */
     private android.view.ViewGroup.LayoutParams cloneLayoutParams(android.view.ViewGroup.LayoutParams lp) {
+        if (lp instanceof android.widget.RelativeLayout.LayoutParams) {
+            return new android.widget.RelativeLayout.LayoutParams((android.widget.RelativeLayout.LayoutParams) lp);
+        }
         if (lp instanceof android.widget.LinearLayout.LayoutParams) {
             return new android.widget.LinearLayout.LayoutParams((android.widget.LinearLayout.LayoutParams) lp);
         }
@@ -198,41 +361,9 @@ public final class SettingsMenuAgent implements Agent {
         }
     }
 
-    /** Add a centered text label with the menu title, styled to match the
-     * source row's own label as closely as reflection allows (size/color) —
-     * full BoldTextView/icon cloning is deferred, see class doc. */
-    private void addLabel(Reflect r, Object content, Object button, Object systemButton) {
-        try {
-            android.widget.TextView label = new android.widget.TextView((android.content.Context) content);
-            label.setText(MENU_TITLE);
-            copyLabelStyle(systemButton, label);
-            android.widget.RelativeLayout.LayoutParams lp = new android.widget.RelativeLayout.LayoutParams(
-                android.widget.RelativeLayout.LayoutParams.WRAP_CONTENT,
-                android.widget.RelativeLayout.LayoutParams.WRAP_CONTENT);
-            lp.addRule(android.widget.RelativeLayout.CENTER_VERTICAL);
-            lp.addRule(android.widget.RelativeLayout.ALIGN_PARENT_START);
-            ((android.widget.RelativeLayout) button).addView(label, lp);
-        } catch (Throwable t) {
-            Log.e(TAG, "addLabel failed: " + t, t);
-        }
-    }
-
-    /** Find the first TextView inside the source row and copy its text size/
-     * color/typeface onto our label; fall back to sane defaults if the
-     * source row has no TextView child (best-effort, never throws). */
-    private void copyLabelStyle(Object systemButton, android.widget.TextView label) {
-        android.widget.TextView srcLabel = findFirstTextView((android.view.View) systemButton);
-        if (srcLabel == null) {
-            label.setTextColor(0xFFFFFFFF);
-            label.setTextSize(16f);
-            return;
-        }
-        label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, srcLabel.getTextSize());
-        label.setTextColor(srcLabel.getCurrentTextColor());
-        label.setTypeface(srcLabel.getTypeface());
-        label.setGravity(srcLabel.getGravity());
-    }
-
+    /** Find the first TextView inside a view tree (used to retarget the
+     * clone's label text without disturbing any other child, e.g. an icon or
+     * chevron). */
     private android.widget.TextView findFirstTextView(android.view.View v) {
         if (v instanceof android.widget.TextView) return (android.widget.TextView) v;
         if (v instanceof android.view.ViewGroup) {
@@ -245,28 +376,18 @@ public final class SettingsMenuAgent implements Agent {
         return null;
     }
 
-    /** Build an OnClickListener that launches ru.voboost.MainActivity. */
-    private Object makeClickListener(Reflect r, Object activity) {
-        // The real implementation needs a generated OnClickListener class (the
-        // JS agent uses registerClassSafe for a dynamic proxy). On Android we
-        // can use Proxy.newProxyInstance with an InvocationHandler.
-        try {
-            Class<?> onClickListener = r.use("android.view.View$OnClickListener");
-            if (onClickListener == null) return null;
-            ClassLoader cl = onClickListener.getClassLoader();
-            return java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[]{onClickListener},
-                new java.lang.reflect.InvocationHandler() {
-                    public Object invoke(Object proxy, Method method, Object[] args) {
-                        if (method.getName().equals("onClick")) {
-                            startApp(r, activity);
-                        }
-                        return null;
-                    }
-                });
-        } catch (Throwable t) {
-            Log.e(TAG, "makeClickListener failed: " + t);
-            return null;
+    /** Find the first ImageView inside a view tree (used to source the
+     * Settings row's chevron drawable for the Voboost row). */
+    private android.widget.ImageView findFirstImageView(android.view.View v) {
+        if (v instanceof android.widget.ImageView) return (android.widget.ImageView) v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                android.widget.ImageView found = findFirstImageView(vg.getChildAt(i));
+                if (found != null) return found;
+            }
         }
+        return null;
     }
 
     /** Launch ru.voboost.MainActivity with an explicit-component intent. */
@@ -307,31 +428,20 @@ public final class SettingsMenuAgent implements Agent {
         }
     }
 
-    private void copyPadding(Reflect r, Object src, Object dst) {
-        try {
-            int l = (int) (Integer) r.call(src, "getPaddingLeft");
-            int t = (int) (Integer) r.call(src, "getPaddingTop");
-            int rr = (int) (Integer) r.call(src, "getPaddingRight");
-            int b = (int) (Integer) r.call(src, "getPaddingBottom");
-            callVoid(r, dst, "setPadding", l, t, rr, b);
-        } catch (Throwable ignored) {}
-    }
-
-    private void insertBeforeSystem(Reflect r, Object container, Object button, Object systemButton) {
-        try {
-            Integer sysId = (Integer) r.call(systemButton, "getId");
-            int count = (int) (Integer) r.call(container, "getChildCount");
-            int insertAt = -1;
-            for (int i = 0; i < count; i++) {
-                Object child = r.call(container, "getChildAt", i);
-                Integer childId = (Integer) r.call(child, "getId");
-                if (sysId != null && childId != null && childId.equals(sysId)) { insertAt = i; break; }
-            }
-            if (insertAt >= 0) callVoid(r, container, "addView", button, insertAt);
-            else callVoid(r, container, "addView", button);
-        } catch (Throwable t) {
-            Log.e(TAG, "insertBeforeSystem failed: " + t);
-        }
+    /** The last row of the scrolling feature-row group — itemsLayout's own
+     * direct children turned out to be just [rowsGroup, mainMenuItemSystemSetting]
+     * (Settings is pinned as itemsLayout's own last child, separate from the
+     * group of regular rows above it) — used as the real-world reference for
+     * "the same spacing as the previous item" rather than a hardcoded guess. */
+    private android.view.View lastGroupRow(Object itemsLayoutObj) {
+        if (!(itemsLayoutObj instanceof android.view.ViewGroup)) return null;
+        android.view.ViewGroup itemsLayout = (android.view.ViewGroup) itemsLayoutObj;
+        if (itemsLayout.getChildCount() == 0) return null;
+        android.view.View child0 = itemsLayout.getChildAt(0);
+        if (!(child0 instanceof android.view.ViewGroup)) return null;
+        android.view.ViewGroup group = (android.view.ViewGroup) child0;
+        if (group.getChildCount() == 0) return null;
+        return group.getChildAt(group.getChildCount() - 1);
     }
 
     private void callVoid(Reflect r, Object obj, String name, Object... args) {
